@@ -53,7 +53,7 @@ describe.each(['en', 'es'])('public metadata (%s)', (locale) => {
       const metadata = await page.generate({
         params: Promise.resolve({ locale, slug: page.slug ?? '' }),
       });
-      expect(metadata.metadataBase?.href).toBe('https://pokestudio.pro/');
+      expect(String(metadata.metadataBase)).toBe('https://pokestudio.pro/');
       expect(absolute(metadata.alternates?.canonical, metadata)).toBe(
         `https://pokestudio.pro/${locale}${page.path}`,
       );

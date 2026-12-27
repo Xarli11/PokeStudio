@@ -1,0 +1,60 @@
+# TEMPORAL, no fusionar: ejecuta el worker compilado en el runner. Sin secretos, sin despliegue, base desechable.
+name: Runtime check (temporary)
+on:
+  push:
+    branches: [test/next-runtime-check]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: A-next15
+            ref: fix/next-15-supported-build
+          - name: B-next16
+            ref: test/next-runtime-check
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+      - uses: ./.github/actions/setup
+      - run: pnpm --filter @pokestudio/database exec supabase start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor
+      - run: pnpm --filter @pokestudio/database exec supabase db reset --local --no-seed
+      - run: node scripts/ci/integration-env.mjs
+      - name: Minimal public reference data
+        run: timeout 600 pnpm --filter @pokestudio/pokemon-data ingest --limit=9
+        continue-on-error: true
+      - name: Unit tests, types and Cloudflare build
+        run: |
+          export NEXT_PUBLIC_SUPABASE_URL="$SUPABASE_URL" NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
+          pnpm --filter @pokestudio/web typecheck
+          pnpm --filter @pokestudio/web test
+          pnpm build:cf
+          ls -l apps/web/.open-next/server-functions/default/apps/web/handler.mjs
+      - name: Run the worker locally and check routes
+        run: |
+          cd apps/web
+          export WRANGLER_SEND_METRICS=false
+          ./node_modules/.bin/wrangler dev --local --port 8799 --ip 127.0.0.1 > /tmp/worker.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null -m 3 http://127.0.0.1:8799/en && break; sleep 1; done
+          cat > /tmp/check.mjs <<'JS'
+          const U='http://127.0.0.1:8799';let bad=0;
+          const T=[['/',307,'/es',{'accept-language':'es-ES,es'}],['/',307,'/en',{'accept-language':'en'}],['/',307,'/es',{cookie:'NEXT_LOCALE=es','accept-language':'en'}],['/pokemon',307,'/es/pokemon',{'accept-language':'es'}],
+          ['/en/pokemon/Bulbasaur',308,'/en/pokemon/bulbasaur'],['/es/moves/TACKLE',308,'/es/moves/tackle'],['/es/abilities/OverGrow',308,'/es/abilities/overgrow'],
+          ['/en',200],['/es',200],['/en/pokemon',200],['/es/pokemon',200],['/en/moves',200],['/es/abilities',200],['/en/build',200],['/es/build/smoke-test-team-1',200],['/en/battle/damage',200],['/es/compare?pokemon=bulbasaur,charmander',200],
+          ['/en/pokemon/bulbasaur',200],['/es/pokemon/charmander',200],['/es/abilities/overgrow',200],['/robots.txt',200],['/sitemap.xml',200],['/api/health',503],['/fr/x',307,'/en/fr/x',{'accept-language':'en'}]];
+          for(const [p,s,l,h] of T){const r=await fetch(U+p,{redirect:'manual',headers:h||{}});const b=await r.text();const loc=r.headers.get('location');const lp=loc&&new URL(loc,U).pathname;
+          const lang=(b.match(/<html[^>]*lang="(\w+)"/)||[])[1];const dig=/"digest"\s*:\s*"(?!\$undefined)[^"]+"/.test(b.replace(/\\+"/g,'"'));
+          const ok=r.status===s&&(!l||lp===l)&&!(s===200&&dig);if(!ok)bad++;console.log(ok?'OK  ':'FAIL',p,r.status,lp||'',lang||'',dig?'digest':'',b.length);}
+          const n=await fetch(U+'/es/pokemon/no-existe');const nb=await n.text();console.log('INFO 404 page',n.status,nb.length);
+          const home=await (await fetch(U+'/en')).text();const img=(home.match(/\/_next\/image\?[^"\s]+/)||[])[0];if(img){const i=await fetch(U+img.replaceAll('&amp;','&').split(' ')[0]);console.log('INFO image',i.status,i.headers.get('content-type'));}
+          const css=(home.match(/\/_next\/static\/[^"]+\.css/)||[])[0];if(css)console.log('INFO css',(await fetch(U+css)).status);
+          console.log('failures',bad);process.exit(bad?1:0);
+          JS
+          node /tmp/check.mjs || { grep -iE 'error' /tmp/worker.log | sort | uniq -c | head -20; exit 1; }

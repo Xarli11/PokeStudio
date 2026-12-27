@@ -1,13 +1,11 @@
 // @ts-check
-import { FlatCompat } from '@eslint/eslintrc';
+import nextCoreWebVitals from 'eslint-config-next/core-web-vitals';
 
 import { baseConfig } from '../../packages/config/eslint-base.mjs';
 
-const compat = new FlatCompat({ baseDirectory: import.meta.dirname });
-
 export default [
   ...baseConfig,
-  ...compat.extends('next/core-web-vitals'),
+  ...nextCoreWebVitals,
   {
     ignores: [
       '.next/**',
