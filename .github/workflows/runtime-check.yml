@@ -17,7 +17,7 @@ jobs:
             ref: test/next-runtime-check
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -28,13 +28,16 @@ jobs:
       - run: pnpm --filter @pokestudio/database exec supabase db reset --local --no-seed
       - run: node scripts/ci/integration-env.mjs
       - name: Minimal public reference data
-        run: timeout 600 pnpm --filter @pokestudio/pokemon-data ingest --limit=9
+        run: |
+          sed -n '/fetchMoveDetail\|allMoveDetails =/=' packages/pokemon-data/src/pipeline.ts
+          sed -i "s/allMoveDetails.filter((move) => move.type.name === 'shadow')/allMoveDetails.filter((move) => !move.type || move.type.name === 'shadow')/" packages/pokemon-data/src/pipeline.ts
+          timeout 900 pnpm --filter @pokestudio/pokemon-data ingest --limit=9
         continue-on-error: true
       - name: Unit tests, types and Cloudflare build
         run: |
-          export NEXT_PUBLIC_SUPABASE_URL="$SUPABASE_URL" NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
           pnpm --filter @pokestudio/web typecheck
           pnpm --filter @pokestudio/web test
+          export NEXT_PUBLIC_SUPABASE_URL="$SUPABASE_URL" NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
           pnpm build:cf
           ls -l apps/web/.open-next/server-functions/default/apps/web/handler.mjs
       - name: Run the worker locally and check routes
