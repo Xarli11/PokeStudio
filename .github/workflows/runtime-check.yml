@@ -29,10 +29,9 @@ jobs:
       - run: node scripts/ci/integration-env.mjs
       - name: Minimal public reference data
         run: |
-          sed -n '/fetchMoveDetail\|allMoveDetails =/=' packages/pokemon-data/src/pipeline.ts
-          sed -i "s/allMoveDetails.filter((move) => move.type.name === 'shadow')/allMoveDetails.filter((move) => !move.type || move.type.name === 'shadow')/" packages/pokemon-data/src/pipeline.ts
+          sed -i "s#await fetch(url, {#await fetch(url.replace('/move/520/', '/move/520'), {#" packages/pokemon-data/src/pokeapi-client.ts
+          git diff --stat
           timeout 900 pnpm --filter @pokestudio/pokemon-data ingest --limit=9
-        continue-on-error: true
       - name: Unit tests, types and Cloudflare build
         run: |
           pnpm --filter @pokestudio/web typecheck
@@ -51,7 +50,7 @@ jobs:
           const T=[['/',307,'/es',{'accept-language':'es-ES,es'}],['/',307,'/en',{'accept-language':'en'}],['/',307,'/es',{cookie:'NEXT_LOCALE=es','accept-language':'en'}],['/pokemon',307,'/es/pokemon',{'accept-language':'es'}],
           ['/en/pokemon/Bulbasaur',308,'/en/pokemon/bulbasaur'],['/es/moves/TACKLE',308,'/es/moves/tackle'],['/es/abilities/OverGrow',308,'/es/abilities/overgrow'],
           ['/en',200],['/es',200],['/en/pokemon',200],['/es/pokemon',200],['/en/moves',200],['/es/abilities',200],['/en/build',200],['/es/build/smoke-test-team-1',200],['/en/battle/damage',200],['/es/compare?pokemon=bulbasaur,charmander',200],
-          ['/en/pokemon/bulbasaur',200],['/es/pokemon/charmander',200],['/es/abilities/overgrow',200],['/robots.txt',200],['/sitemap.xml',200],['/api/health',503],['/fr/x',307,'/en/fr/x',{'accept-language':'en'}]];
+          ['/en/pokemon/bulbasaur',200],['/es/pokemon/charmander',200],['/es/abilities/overgrow',200],['/en/moves/tackle',200],['/robots.txt',200],['/sitemap.xml',200],['/api/health',503],['/fr/x',307,'/en/fr/x',{'accept-language':'en'}]];
           for(const [p,s,l,h] of T){const r=await fetch(U+p,{redirect:'manual',headers:h||{}});const b=await r.text();const loc=r.headers.get('location');const lp=loc&&new URL(loc,U).pathname;
           const lang=(b.match(/<html[^>]*lang="(\w+)"/)||[])[1];const dig=/"digest"\s*:\s*"(?!\$undefined)[^"]+"/.test(b.replace(/\\+"/g,'"'));
           const ok=r.status===s&&(!l||lp===l)&&!(s===200&&dig);if(!ok)bad++;console.log(ok?'OK  ':'FAIL',p,r.status,lp||'',lang||'',dig?'digest':'',b.length);}
