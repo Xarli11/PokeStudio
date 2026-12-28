@@ -33,7 +33,7 @@ jobs:
       - run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
       - run: bash packages/pokemon-data/zz/run.sh ${{ matrix.scenario }}
         env:
-          KILLS: '3 11 14 20 24 28'
+          KILLS: '3 11 14 20 24 28 16'
       - if: matrix.scenario != 'red'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
