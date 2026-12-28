@@ -1146,8 +1146,12 @@ describe('normalizeMachine', () => {
       moveSlug: 'mega-punch',
       versionGroupSlug: 'sword-shield',
       itemSlug: 'tm00',
-      source: { sourceId: 'pokeapi', externalId: '1' },
+      source: { sourceId: 'pokeapi', externalId: 'mega-punch:sword-shield' },
     });
+    // PokéAPI's machine ids are positional: renumbering must not change identity.
+    expect(normalizeMachine({ machine: { ...machine, id: 2 }, sourceId: 'pokeapi' })).toEqual(
+      normalizeMachine({ machine, sourceId: 'pokeapi' }),
+    );
   });
 });
 

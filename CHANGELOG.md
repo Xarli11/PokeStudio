@@ -6,6 +6,20 @@ Use human-readable entries. Do not dump every commit.
 
 ## Unreleased
 
+### Ingestion survives PokéAPI renumbering and interruptions (2026-12-28)
+
+PokéAPI's machine ids are positional and 574 of them changed meaning, which made every refresh fail on
+`machine_move_version_group_key`. Machines are now identified by move and version group. Relation tables
+are no longer cleared before being rewritten: only differences are written and stale rows are deleted last,
+so an interrupted refresh cannot leave learnsets, evolutions, abilities or machines missing.
+
+### Next.js 15 patched and accepted by OpenNext again (2026-12-27)
+
+`next`/`eslint-config-next` 15.5.31, `@opennextjs/cloudflare` 1.21.2 and `wrangler` 4.160.1. The previous
+OpenNext adapter refused every Next.js 15 build after 2026-10-21, and Next.js 15.5.25 lacked the October to
+December 2026 security fixes. Next.js 15 only receives security releases until 2027-01-31: the move to
+Next.js 16 is still pending and must happen before then.
+
 ### Battle Pokémon details (2026-09-30)
 
 Selecting a Pokémon in the Battle Sandbox (active or visible bench) opens an on-demand details sheet:

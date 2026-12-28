@@ -1,6 +1,7 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { normalizeMachine } from '../src/normalize';
 import { persistDataset, type IngestClient, type IngestSchema } from '../src/persist';
 import type { NormalizedDataset } from '../src/types';
 
@@ -295,7 +296,7 @@ describe.skipIf(!hasLocalSupabase)('persistDataset idempotency', () => {
       .from('pokemon_form_ability')
       .select('id')
       .eq('source_id', TEST_SOURCE_ID);
-    expect(links).toHaveLength(1); // link side is idempotent too (delete+reinsert per run)
+    expect(links).toHaveLength(1); // link side is idempotent too
   });
 
   it('a fresh ingestion writes exactly one evolution edge for a two-species family', async () => {
@@ -324,7 +325,7 @@ describe.skipIf(!hasLocalSupabase)('persistDataset idempotency', () => {
       .from('species_evolution')
       .select('id')
       .eq('source_id', TEST_SOURCE_ID);
-    expect(evolutions).toHaveLength(1); // delete+reinsert per run, never accumulates
+    expect(evolutions).toHaveLength(1); // never accumulates
   });
 
   it('removing the evolution edge from the dataset removes it on the next run', async () => {
@@ -401,7 +402,7 @@ describe.skipIf(!hasLocalSupabase)('persistDataset idempotency', () => {
     expect(learnset!.map((r) => r.level).sort()).toEqual([1, 8]);
   });
 
-  it('running learnset ingestion again does not duplicate rows (delete+reinsert per source_id)', async () => {
+  it('running learnset ingestion again does not duplicate rows', async () => {
     await persistDataset(client, makeDataset({ includeMoves: true }));
     await persistDataset(client, makeDataset({ includeMoves: true }));
 
@@ -409,13 +410,12 @@ describe.skipIf(!hasLocalSupabase)('persistDataset idempotency', () => {
       .from('pokemon_form_move')
       .select('id')
       .eq('source_id', TEST_SOURCE_ID);
-    expect(learnset).toHaveLength(1); // delete+reinsert per run, never accumulates
+    expect(learnset).toHaveLength(1); // never accumulates
   });
 
-  it('clears and re-inserts pokemon_form_move across multiple batches, including a short final one', async () => {
-    // DELETE_ID_BATCH_SIZE is 100 (src/persist.ts) — 250 distinct-level rows
-    // forces the clear loop through two full batches plus a short final one
-    // (100, 100, 50), on both the initial clear and the idempotent re-run's.
+  it('removes stale pokemon_form_move rows across multiple batches, including a short final one', async () => {
+    // DELETE_ID_BATCH_SIZE is 100 (src/persist.ts) — going back to one row
+    // deletes 249 stale ones: two full batches plus a short final one.
     const bulkRowCount = 250;
     const dataset = makeDataset({ includeMoves: true });
     dataset.learnsetEntries = Array.from({ length: bulkRowCount }, (_, i) => ({
@@ -440,10 +440,18 @@ describe.skipIf(!hasLocalSupabase)('persistDataset idempotency', () => {
       .from('pokemon_form_move')
       .select('id')
       .eq('source_id', TEST_SOURCE_ID);
-    expect(afterSecond).toHaveLength(bulkRowCount); // cleared and reinserted, never accumulated
+    expect(afterSecond).toHaveLength(bulkRowCount);
+    expect(afterSecond!.map((r) => r.id).sort()).toEqual(afterFirst!.map((r) => r.id).sort()); // untouched
+
+    await persistDataset(client, makeDataset({ includeMoves: true }));
+    const { data: afterThird } = await client
+      .from('pokemon_form_move')
+      .select('id')
+      .eq('source_id', TEST_SOURCE_ID);
+    expect(afterThird).toHaveLength(1);
   });
 
-  it("a source_id-scoped clear never touches another source_id's rows", async () => {
+  it("a source_id-scoped sync never touches another source_id's rows", async () => {
     const OTHER_SOURCE_ID = 'pokestudio-test-other-source';
 
     await client.from('data_sources').upsert(
@@ -494,11 +502,229 @@ describe.skipIf(!hasLocalSupabase)('persistDataset idempotency', () => {
       .from('pokemon_form_move')
       .select('id')
       .eq('source_id', OTHER_SOURCE_ID);
-    expect(otherSourceRows).toHaveLength(1); // untouched by TEST_SOURCE_ID's clear+reinsert
+    expect(otherSourceRows).toHaveLength(1); // untouched by TEST_SOURCE_ID's sync
 
     await client.from('pokemon_form_move').delete().eq('source_id', OTHER_SOURCE_ID);
     await client.from('data_sources').delete().eq('source_id', OTHER_SOURCE_ID);
   });
+});
+
+/** Two moves, each a machine, plus every other relation `syncRows` writes. */
+function makeRelationsDataset(
+  machines: NormalizedDataset['machines'],
+  version: 'before' | 'after',
+): NormalizedDataset {
+  const dataset = makeDataset({ includeMoves: true, includeSecondSpecies: true });
+  const changed = version === 'after';
+  const move = dataset.moves[0]!;
+  dataset.moves = ['testmove', 'testmove-b', 'testmove-c'].map((slug) => ({
+    ...move,
+    slug,
+    statChanges: [
+      { stat: 'attack' as const, change: -1 },
+      { stat: 'defense' as const, change: changed ? 2 : 1 },
+    ],
+    source: { sourceId: TEST_SOURCE_ID, externalId: `move-${slug}` },
+  }));
+  dataset.abilities.push({
+    ...dataset.abilities[0]!,
+    slug: 'testability-b',
+    source: { sourceId: TEST_SOURCE_ID, externalId: 'ability-90002' },
+  });
+  dataset.formAbilities.push({
+    formSlug: 'testmon',
+    abilitySlug: changed ? 'testability-b' : 'testability',
+    slot: 2,
+    isHidden: true,
+  });
+  // Nested keys in a non-jsonb order: they must still compare as unchanged.
+  const evolution = { ...dataset.evolutions[0]!, raw: { trigger: { url: '', name: 'x' }, a: 1 } };
+  dataset.evolutions = [evolution, { ...evolution, minLevel: changed ? 30 : 20 }];
+  const entry = dataset.learnsetEntries[0]!;
+  dataset.learnsetEntries = (changed ? [1, 2, 4] : [1, 2, 3]).map((level) => ({
+    ...entry,
+    level,
+    sortOrder: changed && level === 2 ? 9 : level,
+  }));
+  dataset.machines = machines;
+  return dataset;
+}
+
+function pokeApiMachine(id: number, move: string, item: string) {
+  return normalizeMachine({
+    machine: {
+      id,
+      move: { name: move, url: '' },
+      item: { name: item, url: '' },
+      version_group: { name: 'testversion', url: '' },
+    },
+    sourceId: TEST_SOURCE_ID,
+  });
+}
+
+describe.skipIf(!hasLocalSupabase)('persistDataset renumbering and interruption', () => {
+  const SYNCED = {
+    pokemon_form_ability: 'pokemon_form_id, slot, ability_id, is_hidden',
+    species_evolution: 'from_species_id, to_species_id, min_level, raw_condition',
+    move_stat_change: 'move_id, sort_order, stat, change',
+    pokemon_form_move:
+      'pokemon_form_id, move_id, version_group_id, learn_method, level, sort_order',
+    machine: 'move_id, version_group_id, item_slug, external_id',
+  } as const;
+  let failAtWrite = Infinity;
+  let failAfterCommit = false;
+  let writes = 0;
+  const crashedAt = new Set<string>();
+  let client: IngestClient;
+
+  async function cleanUp() {
+    for (const table of [
+      ...(Object.keys(SYNCED) as (keyof typeof SYNCED)[]),
+      'ability',
+      'move',
+      'version_group',
+      'move_learn_method',
+      'pokemon_form',
+      'species',
+    ] as const) {
+      const { error } = await client.from(table).delete().eq('source_id', TEST_SOURCE_ID);
+      if (error) throw new Error(error.message);
+    }
+  }
+
+  /** Every synced row, without ids, as sorted strings. */
+  async function snapshot(): Promise<Record<string, string[]>> {
+    const result: Record<string, string[]> = {};
+    for (const [table, columns] of Object.entries(SYNCED)) {
+      const { data, error } = await (client as unknown as SupabaseClient)
+        .from(table)
+        .select(columns)
+        .eq('source_id', TEST_SOURCE_ID);
+      if (error) throw new Error(error.message);
+      result[table] = data.map((row) => JSON.stringify(row)).sort();
+    }
+    return result;
+  }
+
+  // What Cloud DEV holds today: PokéAPI's own positional ids.
+  const legacyMachines = [
+    { id: '1', move: 'testmove', item: 'tm01' },
+    { id: '2', move: 'testmove-b', item: 'tm02' },
+  ].map(({ id, move, item }) => ({
+    ...pokeApiMachine(Number(id), move, item),
+    source: { sourceId: TEST_SOURCE_ID, externalId: id },
+  }));
+  // PokéAPI inserts a row first: every later id now means another machine.
+  const renumberedMachines = [
+    pokeApiMachine(1, 'testmove-c', 'tm00'),
+    pokeApiMachine(2, 'testmove', 'tm01'),
+    pokeApiMachine(3, 'testmove-b', 'tm02'),
+  ];
+
+  beforeAll(async () => {
+    client = createClient<IngestSchema>(supabaseUrl!, secretKey!, {
+      auth: { autoRefreshToken: false, persistSession: false },
+      global: {
+        fetch: async (input, init) => {
+          const isWrite = !['GET', 'HEAD'].includes(init?.method ?? 'GET');
+          if (!isWrite || ++writes !== failAtWrite) return fetch(input, init);
+          crashedAt.add(`${init?.method} ${new URL(String(input)).pathname.split('/').at(-1)}`);
+          if (failAfterCommit) await fetch(input, init); // committed, response lost
+          throw new Error('simulated crash');
+        },
+      },
+    });
+    await cleanUp();
+  });
+
+  afterAll(async () => {
+    failAtWrite = Infinity;
+    await cleanUp();
+  });
+
+  it('accepts a PokéAPI machine renumbering over rows stored with its old ids', async () => {
+    await persistDataset(client, makeRelationsDataset(legacyMachines, 'before'));
+    const { data: before } = await client
+      .from('machine')
+      .select('id')
+      .eq('source_id', TEST_SOURCE_ID);
+
+    await persistDataset(client, makeRelationsDataset(renumberedMachines, 'after'));
+
+    const { data: after } = await client
+      .from('machine')
+      .select('id, external_id')
+      .eq('source_id', TEST_SOURCE_ID);
+    expect(after!.map((row) => row.external_id).sort()).toEqual([
+      'testmove-b:testversion',
+      'testmove-c:testversion',
+      'testmove:testversion',
+    ]);
+    const idsAfter = after!.map((row) => row.id);
+    for (const row of before!) expect(idsAfter).toContain(row.id); // updated in place
+  });
+
+  it('removes a machine that no longer exists upstream', async () => {
+    await persistDataset(client, makeRelationsDataset(renumberedMachines, 'after'));
+    await persistDataset(client, makeRelationsDataset(renumberedMachines.slice(1), 'after'));
+    expect((await snapshot()).machine).toHaveLength(2);
+  });
+
+  it.each([false, true])(
+    'a crash at any write loses nothing and a re-run converges (response lost: %s)',
+    { timeout: 120_000 },
+    async (afterCommit) => {
+      const before = makeRelationsDataset(legacyMachines, 'before');
+      const after = makeRelationsDataset(renumberedMachines, 'after');
+      // Parents first, so ids and the slugs preserved for them stay the same throughout.
+      await persistDataset(client, after);
+      const expected = await snapshot();
+      await persistDataset(client, before);
+      const initial = await snapshot();
+      expect(initial).not.toEqual(expected);
+
+      crashedAt.clear();
+      for (let n = 1; ; n++) {
+        await persistDataset(client, before);
+        expect(await snapshot()).toEqual(initial);
+
+        writes = 0;
+        failAtWrite = n;
+        failAfterCommit = afterCommit;
+        const crashed = await persistDataset(client, after).then(
+          () => false,
+          () => true,
+        );
+        failAtWrite = Infinity;
+        if (!crashed) break;
+
+        const interrupted = await snapshot();
+        for (const table of Object.keys(SYNCED)) {
+          const rows = interrupted[table]!;
+          const allowed = new Set([...initial[table]!, ...expected[table]!]);
+          expect(new Set(rows).size, `${table} duplicates at write ${n}`).toBe(rows.length);
+          expect(rows.filter((row) => !allowed.has(row))).toEqual([]);
+          const kept = expected[table]!.filter((row) => initial[table]!.includes(row));
+          expect(rows, `${table} lost rows at write ${n}`).toEqual(expect.arrayContaining(kept));
+          expect(rows.length).toBeGreaterThanOrEqual(
+            Math.min(initial[table]!.length, expected[table]!.length),
+          );
+        }
+
+        await persistDataset(client, after);
+        expect(await snapshot()).toEqual(expected);
+      }
+      // The loop only ends once a run needs no more writes; prove it hit the risky ones.
+      expect([...crashedAt]).toEqual(
+        expect.arrayContaining([
+          ...Object.keys(SYNCED).map((table) => `POST ${table}`),
+          'DELETE species_evolution',
+          'DELETE move_stat_change',
+          'DELETE pokemon_form_move',
+        ]),
+      );
+    },
+  );
 });
 
 describe.skipIf(hasLocalSupabase)('persistDataset idempotency (no local Supabase)', () => {

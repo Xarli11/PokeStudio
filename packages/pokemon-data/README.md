@@ -47,9 +47,9 @@ normalize (species + form + ability + form/ability link + evolution edge
     ↓
 validate (invariants — packages/pokemon-data/src/validate.ts; failure blocks persist entirely)
     ↓
-persist (species/forms/abilities/moves/version-groups/learn-methods/machines: batched upsert by
-         (source_id, external_id) identity; form/ability links + evolution edges + learnset
-         entries: batched full replacement per source_id —
+persist (species/forms/abilities/moves/version-groups/learn-methods: batched upsert by
+         (source_id, external_id) identity; form/ability links, evolution edges, stat changes,
+         learnset entries and machines: differences only, stale rows deleted last —
          packages/pokemon-data/src/persist.ts, ADR-0011 decision 3/ADR-0013)
 ```
 
@@ -66,11 +66,10 @@ shared by dozens of Pokémon, and every stage of a chain points at the same chai
 
 Re-running `ingest` never duplicates species/forms/abilities: rows are matched by upstream identity
 (`source_id` + `external_id`, not slug), and an existing row's `slug` is always preserved verbatim
-on update — only other fields (name, types, stats, category, effect text) refresh. The two join
-tables without an independent upstream identity (`pokemon_form_ability`, `species_evolution`) are
-instead fully replaced per `source_id` on each run — still idempotent (identical row set, never
-duplicated), just not identity-preserving since there is no stable identity to preserve (ADR-0011
-decision 3). See `src/persist.ts`'s top comment for the full write strategy, and
+on update — only other fields (name, types, stats, category, effect text) refresh. Tables
+without a stable upstream identity (form/ability links, evolution edges, stat changes, learnsets,
+machines) are synced by content instead: see docs/engineering/DATABASE.md "Ingestion write strategy".
+See `src/persist.ts`'s top comment for the full write strategy, and
 `tests/persist.integration.test.ts` for the executable proof (species/forms/abilities upsert
 in place; form/ability links and evolution edges never accumulate across runs, and correctly
 shrink when a re-fetch drops a row).
