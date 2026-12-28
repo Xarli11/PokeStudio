@@ -305,3 +305,8 @@ savings — this section governs _how_ work is done, not _how much_ gets verifie
 - Keep progress updates concise — narrate meaningful changes, not every read/command. Final
   reports emphasize changes, decisions, validation and remaining debt over retelling the task;
   match report size to task size, not to a fixed template.
+
+## 23. Tasks
+
+Linear, team Engineering (ENG), project “PokeStudio”. Roadmap and phase order stay in
+`docs/product/ROADMAP.md` (§19).
