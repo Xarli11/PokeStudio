@@ -574,6 +574,7 @@ describe.skipIf(!hasLocalSupabase)('persistDataset renumbering and interruption'
   let failAtWrite = Infinity;
   let failAfterCommit = false;
   let writes = 0;
+  const crashedAt = new Set<string>();
   let client: IngestClient;
 
   async function cleanUp() {
@@ -627,6 +628,7 @@ describe.skipIf(!hasLocalSupabase)('persistDataset renumbering and interruption'
         fetch: async (input, init) => {
           const isWrite = !['GET', 'HEAD'].includes(init?.method ?? 'GET');
           if (!isWrite || ++writes !== failAtWrite) return fetch(input, init);
+          crashedAt.add(`${init?.method} ${new URL(String(input)).pathname.split('/').at(-1)}`);
           if (failAfterCommit) await fetch(input, init); // committed, response lost
           throw new Error('simulated crash');
         },
@@ -681,7 +683,7 @@ describe.skipIf(!hasLocalSupabase)('persistDataset renumbering and interruption'
       const initial = await snapshot();
       expect(initial).not.toEqual(expected);
 
-      let crashes = 0;
+      crashedAt.clear();
       for (let n = 1; ; n++) {
         await persistDataset(client, before);
         expect(await snapshot()).toEqual(initial);
@@ -695,7 +697,6 @@ describe.skipIf(!hasLocalSupabase)('persistDataset renumbering and interruption'
         );
         failAtWrite = Infinity;
         if (!crashed) break;
-        crashes++;
 
         const interrupted = await snapshot();
         for (const table of Object.keys(SYNCED)) {
@@ -713,7 +714,15 @@ describe.skipIf(!hasLocalSupabase)('persistDataset renumbering and interruption'
         await persistDataset(client, after);
         expect(await snapshot()).toEqual(expected);
       }
-      expect(crashes).toBeGreaterThan(15); // every write of the run was exercised
+      // The loop only ends once a run needs no more writes; prove it hit the risky ones.
+      expect([...crashedAt]).toEqual(
+        expect.arrayContaining([
+          ...Object.keys(SYNCED).map((table) => `POST ${table}`),
+          'DELETE species_evolution',
+          'DELETE move_stat_change',
+          'DELETE pokemon_form_move',
+        ]),
+      );
     },
   );
 });
