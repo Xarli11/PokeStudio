@@ -18,14 +18,14 @@
     "deploy:cf:built": "opennextjs-cloudflare deploy"
   },
   "dependencies": {
-    "@opennextjs/cloudflare": "^1.20.6",
+    "@opennextjs/cloudflare": "^1.21.2",
     "@pokestudio/battle-engine": "workspace:*",
     "@pokestudio/damage": "workspace:*",
     "@pokestudio/database": "workspace:*",
     "@pokestudio/i18n": "workspace:*",
     "@pokestudio/pokemon-data": "workspace:*",
     "@pokestudio/ui": "workspace:*",
-    "next": "^15.1.4",
+    "next": "^15.5.31",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -36,11 +36,11 @@
     "@testing-library/react": "^16.1.0",
     "@types/react": "^19.0.4",
     "@types/react-dom": "^19.0.2",
-    "eslint-config-next": "^15.1.4",
+    "eslint-config-next": "^15.5.31",
     "jsdom": "^25.0.1",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8",
-    "wrangler": "^4.130.0"
+    "wrangler": "^4.160.1"
   }
 }

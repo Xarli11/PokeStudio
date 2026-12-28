@@ -593,10 +593,14 @@ export function normalizeMachine(params: {
   machine: PokeApiMachine;
   sourceId: string;
 }): NormalizedMachine {
+  const moveSlug = params.machine.move.name;
+  const versionGroupSlug = params.machine.version_group.name;
   return {
-    moveSlug: params.machine.move.name,
-    versionGroupSlug: params.machine.version_group.name,
+    moveSlug,
+    versionGroupSlug,
     itemSlug: params.machine.item.name,
-    source: { sourceId: params.sourceId, externalId: String(params.machine.id) },
+    // Not PokéAPI's machine id: it is the row's position in their CSV, so an
+    // insertion reassigns it (2026-11: 574 ids changed meaning).
+    source: { sourceId: params.sourceId, externalId: `${moveSlug}:${versionGroupSlug}` },
   };
 }

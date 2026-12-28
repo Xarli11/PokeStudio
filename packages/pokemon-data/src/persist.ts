@@ -271,19 +271,11 @@ export interface PersistResult {
 }
 
 const BATCH_SIZE = 500;
+/** `syncRows` batch: ~370 round trips for a first `pokemon_form_move` load (~725k rows), not ~1500. */
+const SYNC_BATCH_SIZE = 2000;
 /**
- * Larger batch size for `pokemon_form_move` only — at ~750k rows (Phase
- * 1C.2, docs/adr/0013-moves-learnsets-schema.md scale estimate), the default
- * 500-row batch would mean ~1500 round trips; 2000 keeps each payload small
- * (~a few hundred KB) while cutting that to ~375.
- */
-const LEARNSET_BATCH_SIZE = 2000;
-/**
- * Small batch size for deleting `pokemon_form_move` rows by id — unlike an
- * insert, PostgREST encodes an `.in('id', [...])` filter as a literal
- * comma-separated list *in the URL query string*, so anything close to
- * LEARNSET_BATCH_SIZE (2000 UUIDs, ~74KB) is rejected outright as a Bad
- * Request before it ever reaches Postgres. 100 UUIDs keeps the URL a few KB.
+ * PostgREST encodes an `.in('id', [...])` filter in the URL query string, so
+ * thousands of UUIDs are rejected as a Bad Request. 100 keeps it a few KB.
  */
 const DELETE_ID_BATCH_SIZE = 100;
 
@@ -326,6 +318,96 @@ async function selectAllRows<T>(
   return rows;
 }
 
+type SyncedTable =
+  | 'pokemon_form_ability'
+  | 'species_evolution'
+  | 'move_stat_change'
+  | 'pokemon_form_move'
+  | 'machine';
+
+/** Key-order independent: `jsonb` does not preserve the key order it was given. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, nested: unknown) =>
+    nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+      ? Object.fromEntries(Object.entries(nested).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : nested,
+  );
+}
+
+/**
+ * Makes `table` hold exactly `rows` for `sourceId`, writing only differences:
+ * new/changed rows first, stale ones deleted last. PostgREST offers no
+ * transaction across requests, so this order is the safety property: a run
+ * killed at any point never loses a fact that is both in the old and the new
+ * dataset — at worst some outdated rows remain until the next run, which
+ * converges to the same result. Clearing the table first (the previous
+ * approach) left it empty or partial instead.
+ *
+ * `naturalKey` must match a unique constraint. Without one, the whole row is
+ * its identity, so a changed row is an insert plus a delete.
+ */
+async function syncRows<T extends SyncedTable>(
+  client: IngestClient,
+  table: T,
+  sourceId: string,
+  rows: IngestSchema['public']['Tables'][T]['Insert'][],
+  naturalKey?: (keyof IngestSchema['public']['Tables'][T]['Insert'] & string)[],
+): Promise<number> {
+  type Row = Record<string, unknown>;
+  // supabase-js cannot resolve its column types for a generic table name.
+  const db = client as unknown as SupabaseClient;
+  const columns = Object.keys(rows[0] ?? {});
+  const keyColumns: string[] = naturalKey ?? columns;
+  const keyOf = (row: Row) => canonicalJson(keyColumns.map((column) => row[column]));
+
+  const pending = new Map((rows as Row[]).map((row) => [keyOf(row), row]));
+  if (pending.size !== rows.length) throw new Error(`Duplicate ${table} rows in the dataset.`);
+
+  const staleIds: string[] = [];
+  let unchanged = 0;
+  let lastId: string | undefined;
+  for (;;) {
+    let query = db
+      .from(table)
+      .select(['id', ...columns].join(','))
+      .eq('source_id', sourceId)
+      .order('id')
+      .limit(PAGE_SIZE);
+    if (lastId) query = query.gt('id', lastId);
+    const { data, error } = await query;
+    if (error) throw new Error(`Failed to read ${table}: ${error.message}`);
+    const page = data as unknown as (Row & { id: string })[];
+    if (page.length === 0) break;
+    for (const existing of page) {
+      const key = keyOf(existing);
+      const wanted = pending.get(key);
+      if (!wanted) {
+        staleIds.push(existing.id);
+      } else if (columns.every((c) => canonicalJson(existing[c]) === canonicalJson(wanted[c]))) {
+        pending.delete(key);
+        unchanged++;
+      }
+    }
+    lastId = page.at(-1)!.id;
+  }
+
+  const writes = chunk([...pending.values()], SYNC_BATCH_SIZE);
+  for (const batch of writes) {
+    const { error } = naturalKey
+      ? await db.from(table).upsert(batch, { onConflict: naturalKey.join(',') })
+      : await db.from(table).insert(batch);
+    if (error) throw new Error(`Failed to write ${table} batch: ${error.message}`);
+  }
+  for (const ids of chunk(staleIds, DELETE_ID_BATCH_SIZE)) {
+    const { error } = await db.from(table).delete().in('id', ids);
+    if (error) throw new Error(`Failed to delete stale ${table} rows: ${error.message}`);
+  }
+  console.warn(
+    `[persist] ${table}: ${pending.size} written, ${staleIds.length} deleted, ${unchanged} unchanged.`,
+  );
+  return writes.length;
+}
+
 async function upsertDataSource(client: IngestClient, provenance: DataProvenance): Promise<void> {
   const { error } = await client.from('data_sources').upsert(
     {
@@ -358,6 +440,7 @@ async function upsertDataSource(client: IngestClient, provenance: DataProvenance
  * not built: it would need a bespoke Postgres function/RPC for a dev
  * ingestion tool, for a failure mode (mid-run crash) re-running already
  * recovers from (docs/engineering/DATABASE.md "Ingestion write strategy").
+ * Relation tables without a stable upstream identity go through `syncRows`.
  */
 export async function persistDataset(
   client: IngestClient,
@@ -503,18 +586,13 @@ export async function persistDataset(
     };
   });
 
-  const { error: deleteFormAbilityError } = await client
-    .from('pokemon_form_ability')
-    .delete()
-    .eq('source_id', dataset.provenance.sourceId);
-  if (deleteFormAbilityError) {
-    throw new Error(`Failed to clear pokemon_form_ability: ${deleteFormAbilityError.message}`);
-  }
-  for (const batch of chunk(formAbilitiesPayload, BATCH_SIZE)) {
-    const { error } = await client.from('pokemon_form_ability').insert(batch);
-    if (error) throw new Error(`Failed to insert pokemon_form_ability batch: ${error.message}`);
-    batches++;
-  }
+  batches += await syncRows(
+    client,
+    'pokemon_form_ability',
+    dataset.provenance.sourceId,
+    formAbilitiesPayload,
+    ['pokemon_form_id', 'slot'],
+  );
 
   const speciesIdRowsForEvolutions = await selectAllRows((from, to) =>
     client.from('species').select('id, slug').range(from, to),
@@ -557,18 +635,12 @@ export async function persistDataset(
     };
   });
 
-  const { error: deleteEvolutionError } = await client
-    .from('species_evolution')
-    .delete()
-    .eq('source_id', dataset.provenance.sourceId);
-  if (deleteEvolutionError) {
-    throw new Error(`Failed to clear species_evolution: ${deleteEvolutionError.message}`);
-  }
-  for (const batch of chunk(evolutionsPayload, BATCH_SIZE)) {
-    const { error } = await client.from('species_evolution').insert(batch);
-    if (error) throw new Error(`Failed to insert species_evolution batch: ${error.message}`);
-    batches++;
-  }
+  batches += await syncRows(
+    client,
+    'species_evolution',
+    dataset.provenance.sourceId,
+    evolutionsPayload,
+  );
 
   // Moves: identity-based upsert, same slug-preserving pattern as
   // species/pokemon_form/ability above.
@@ -671,7 +743,7 @@ export async function persistDataset(
   // move_stat_change has no independent identity of its own upstream
   // (PokéAPI's move.stat_changes entries are array positions, not
   // addressable resources — same reasoning as pokemon_form_move), so it is
-  // fully replaced per source_id per run rather than upserted by identity.
+  // synced by content rather than upserted by identity.
   const moveStatChangesPayload = dataset.moves.flatMap((move) => {
     const moveId = moveIdBySlug.get(move.slug);
     if (!moveId) throw new Error(`Orphan move stat change: unknown move "${move.slug}"`);
@@ -684,24 +756,17 @@ export async function persistDataset(
     }));
   });
 
-  const { error: deleteMoveStatChangeError } = await client
-    .from('move_stat_change')
-    .delete()
-    .eq('source_id', dataset.provenance.sourceId);
-  if (deleteMoveStatChangeError) {
-    throw new Error(`Failed to clear move_stat_change: ${deleteMoveStatChangeError.message}`);
-  }
-  for (const batch of chunk(moveStatChangesPayload, BATCH_SIZE)) {
-    const { error } = await client.from('move_stat_change').insert(batch);
-    if (error) throw new Error(`Failed to insert move_stat_change batch: ${error.message}`);
-    batches++;
-  }
+  batches += await syncRows(
+    client,
+    'move_stat_change',
+    dataset.provenance.sourceId,
+    moveStatChangesPayload,
+  );
 
   // pokemon_form_move has no independent identity of its own upstream
   // (PokéAPI's version_group_details entries are array positions, not
   // addressable resources — same reasoning as pokemon_form_ability/
-  // species_evolution, ADR-0011 decision 3), so it is fully replaced per
-  // source_id per run rather than upserted by identity.
+  // species_evolution, ADR-0011 decision 3), so it is synced by content.
   const learnsetPayload = dataset.learnsetEntries.map((entry) => {
     const formId = formIdBySlug.get(entry.formSlug);
     if (!formId) throw new Error(`Orphan learnset entry: unknown form "${entry.formSlug}"`);
@@ -722,59 +787,16 @@ export async function persistDataset(
     };
   });
 
-  // A single unbounded DELETE over this table's ~700k rows exceeds Supabase
-  // Cloud's 2min statement_timeout (service_role has no override, and hits
-  // the database default) even though it completes fine against the Pi's
-  // self-hosted Postgres — so this clears the table in id-bounded batches
-  // instead of one statement, same batch size as the re-insert below.
-  //
-  // This makes the overall replace *rerunnable* after a crash (each batch
-  // commits independently, so a killed process just leaves fewer rows to
-  // delete/insert next run — verified 2026-09-15) but it is NOT atomic
-  // across the whole operation: a reader querying mid-run can observe a
-  // partially-cleared table, and this alone does not stop two ingestion
-  // *processes* from racing each other (that's what withIngestLock /
-  // src/ingest-lock.ts's advisory lock is for — one writer at a time;
-  // this loop's batching only makes a single writer's replace resumable).
-  let deletedCount = 0;
-  const DELETE_PROGRESS_EVERY = 20; // every ~2000 rows — coarse, not per-row
-  for (let deleteBatchNumber = 1; ; deleteBatchNumber++) {
-    const { data: idsToDelete, error: selectIdsError } = await client
-      .from('pokemon_form_move')
-      .select('id')
-      .eq('source_id', dataset.provenance.sourceId)
-      .limit(DELETE_ID_BATCH_SIZE);
-    if (selectIdsError) {
-      throw new Error(`Failed to read pokemon_form_move rows to clear: ${selectIdsError.message}`);
-    }
-    if (!idsToDelete || idsToDelete.length === 0) break;
-    const { error: deleteLearnsetError } = await client
-      .from('pokemon_form_move')
-      .delete()
-      .in(
-        'id',
-        idsToDelete.map((row) => row.id),
-      );
-    if (deleteLearnsetError) {
-      throw new Error(`Failed to clear pokemon_form_move: ${deleteLearnsetError.message}`);
-    }
-    deletedCount += idsToDelete.length;
-    if (deleteBatchNumber % DELETE_PROGRESS_EVERY === 0) {
-      console.warn(`[persist] pokemon_form_move: cleared ${deletedCount} rows so far...`);
-    }
-  }
-  if (deletedCount > 0) {
-    console.warn(`[persist] pokemon_form_move: cleared ${deletedCount} rows total.`);
-  }
-  for (const batch of chunk(learnsetPayload, LEARNSET_BATCH_SIZE)) {
-    const { error } = await client.from('pokemon_form_move').insert(batch);
-    if (error) throw new Error(`Failed to insert pokemon_form_move batch: ${error.message}`);
-    batches++;
-  }
+  batches += await syncRows(
+    client,
+    'pokemon_form_move',
+    dataset.provenance.sourceId,
+    learnsetPayload,
+    ['pokemon_form_id', 'move_id', 'version_group_id', 'learn_method', 'level'],
+  );
 
-  // Machines: identity-based upsert, same pattern as move/ability/species —
-  // but with no slug to preserve (machine has none), the upsert can write
-  // directly without a read-back-existing-rows step first.
+  // Machines are identified by (move, version group), never by PokéAPI's
+  // machine id: that id is positional and gets reassigned (normalizeMachine).
   const machinesPayload = dataset.machines.map((machine) => {
     const moveId = moveIdBySlug.get(machine.moveSlug);
     if (!moveId) throw new Error(`Orphan machine: unknown move "${machine.moveSlug}"`);
@@ -791,13 +813,10 @@ export async function persistDataset(
     };
   });
 
-  for (const batch of chunk(machinesPayload, BATCH_SIZE)) {
-    const { error } = await client
-      .from('machine')
-      .upsert(batch, { onConflict: 'source_id,external_id' });
-    if (error) throw new Error(`Failed to upsert machine batch: ${error.message}`);
-    batches++;
-  }
+  batches += await syncRows(client, 'machine', dataset.provenance.sourceId, machinesPayload, [
+    'move_id',
+    'version_group_id',
+  ]);
 
   // Natures: identity-based upsert, same slug-preserving pattern as
   // ability/move above.

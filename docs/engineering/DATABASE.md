@@ -112,7 +112,7 @@ slot, hidden or not); `supabase/migrations/20260910130000_pokemon_evolutions.sql
 represent branching (Eevee, 8 targets) and multiple independently valid methods to the same target
 (Feebas -> Milotic) without hacks. See ADR-0011 for the full rationale, including why the two join
 tables (`pokemon_form_ability`, `species_evolution`) have no independent external identity of their
-own and are fully replaced per `source_id` on each ingestion run instead of upserted by identity.
+own and are synced by content on each ingestion run instead of upserted by identity.
 Fully populated: 313 abilities, 3369 form/ability links, 553 evolution edges.
 
 **Moves and learnsets** (Phase 1C.2, ADR-0013) are implemented too:
@@ -159,19 +159,18 @@ true single-transaction, all-or-nothing ingestion was deliberately not built: fo
 tool, "resumable via idempotent re-run" is a materially simpler correct answer to the same failure
 mode (a mid-run crash) than the RPC would be. See `packages/pokemon-data/src/persist.ts`.
 
-`ability` follows the same identity-based upsert. `pokemon_form_ability` and `species_evolution`
-(Phase 1C.1) use a different strategy — every row for a given `source_id` is deleted and
-re-inserted on each run, rather than upserted by identity — because neither has a stable external
-id of its own (PokéAPI's `abilities[]`/`evolution_details[]` entries are array positions, not
-addressable resources). Still idempotent (re-running produces the identical row set, not
-duplicates); see ADR-0011 decision 3.
+`ability`, `move`, `version_group` and `move_learn_method` follow the same identity-based upsert.
 
-`move`/`version_group`/`move_learn_method`/`machine` (Phase 1C.2) follow the identity-based upsert
-pattern too. `pokemon_form_move` follows the delete-and-reinsert pattern (same reasoning as
-`pokemon_form_ability` — `version_group_details` entries are array positions upstream, ADR-0011
-decision 3/ADR-0013), but at a different batch size: ~740k-750k rows estimated at full scale means
-the default 500-row batch would need ~1500 round trips, so `persistDataset` uses a 2000-row batch
-for this table only (`packages/pokemon-data/src/persist.ts`).
+`pokemon_form_ability`, `species_evolution`, `move_stat_change`, `pokemon_form_move` and `machine`
+have no stable identity upstream: they are array positions, and PokéAPI's machine `id` is a CSV row
+position that gets reassigned. `syncRows` (`packages/pokemon-data/src/persist.ts`) makes each one
+match the dataset by content or natural key: it reads the existing rows, writes only new or changed
+ones, and deletes stale ones last. Consequences:
+
+- An interrupted run never removes a fact present in both datasets. Until the next run, a table can
+  mix updated rows with outdated ones; there is no snapshot isolation across batches or tables.
+- Re-running converges to the same content, and an unchanged dataset writes nothing to these tables.
+- `machine` is keyed by `(move_id, version_group_id)`; its `external_id` is `<move>:<version-group>`.
 
 ### Generated database types
 
