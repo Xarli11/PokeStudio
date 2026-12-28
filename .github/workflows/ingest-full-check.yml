@@ -1,0 +1,48 @@
+name: Ingest full check (temporary)
+on:
+  push:
+    branches: [test/ingest-full-check]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh, broken, kill, red]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: ./.github/actions/setup
+      - name: Snapshots and previous code
+        run: |
+          for x in today:b8b5ba7f990ced20bdffdb902685a9ea69df1931 sept:02a8d9dd1b1a4e102b8b32d786d17017e8c9769a; do
+            mkdir -p "$RUNNER_TEMP/data/${x%%:*}"
+            curl -fsSL "https://codeload.github.com/PokeAPI/api-data/tar.gz/${x#*:}" | tar -xz -C "$RUNNER_TEMP/data/${x%%:*}" --strip-components=4 --wildcards '*/data/api/v2'
+          done
+          git worktree add "$RUNNER_TEMP/old" 06ccfab76d5bd1cc76c7bee88730c789f0b8d31a
+          cp -r packages/pokemon-data/zz "$RUNNER_TEMP/old/packages/pokemon-data/"
+          (cd "$RUNNER_TEMP/old" && pnpm install --frozen-lockfile --ignore-scripts --filter @pokestudio/pokemon-data...)
+      - run: pnpm --filter @pokestudio/database exec supabase start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor
+      - run: node scripts/ci/integration-env.mjs
+      - run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      - run: bash packages/pokemon-data/zz/run.sh ${{ matrix.scenario }}
+        env:
+          KILLS: '3 11 14 20 24 28'
+      - if: matrix.scenario != 'red'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/digest.txt
+  compare:
+    needs: load
+    runs-on: ubuntu-24.04
+    steps:
+      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" && sha256sum digest-*/digest.txt && cmp digest-fresh/digest.txt digest-broken/digest.txt && cmp digest-fresh/digest.txt digest-kill/digest.txt && cat digest-fresh/digest.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
