@@ -109,6 +109,15 @@ explicit alternative) is deferred — this phase never silently merges historica
 games (every query is explicitly scoped to one version group), it just doesn't yet let a user pick
 a different one.
 
+### 5. Amendment (2026-12-28): machine identity and non-destructive writes
+
+PokéAPI's machine `id` is a CSV row position: an upstream insertion reassigned 574 ids and broke the
+identity upsert. `machine` is now keyed by `(move_id, version_group_id)`. Alternatives rejected:
+delete-and-reinsert (an interruption leaves rows missing), dropping `external_id`'s unique constraint
+(a migration for no extra benefit), and a transactional SQL function (a migration, and ~725k learnset
+rows do not fit one call). The "fully replaces a form's rows" strategy above is superseded by the
+diff-based one in docs/engineering/DATABASE.md "Ingestion write strategy".
+
 ## Consequences
 
 - `packages/pokemon-data` gains three new fetch phases (moves, version groups, learn methods) plus

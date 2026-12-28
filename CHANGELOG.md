@@ -6,6 +6,13 @@ Use human-readable entries. Do not dump every commit.
 
 ## Unreleased
 
+### Ingestion survives PokéAPI renumbering and interruptions (2026-12-28)
+
+PokéAPI's machine ids are positional and 574 of them changed meaning, which made every refresh fail on
+`machine_move_version_group_key`. Machines are now identified by move and version group. Relation tables
+are no longer cleared before being rewritten: only differences are written and stale rows are deleted last,
+so an interrupted refresh cannot leave learnsets, evolutions, abilities or machines missing.
+
 ### Next.js 15 patched and accepted by OpenNext again (2026-12-27)
 
 `next`/`eslint-config-next` 15.5.31, `@opennextjs/cloudflare` 1.21.2 and `wrangler` 4.160.1. The previous
